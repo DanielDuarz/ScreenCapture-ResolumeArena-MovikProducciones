@@ -130,7 +130,7 @@ static CFFGLPluginInfo PluginInfo(
 	2,
 	1,
 	1,
-	2,
+	3,
 	FF_SOURCE,
 	"Native macOS Screen & Window Capture (ScreenCaptureKit + OpenGL 4.1)",
 	"Movik Producciones - Native macOS FFGL Screen & Window Capture"

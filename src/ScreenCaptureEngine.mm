@@ -59,9 +59,9 @@ struct ScreenCaptureEngineImpl : public std::enable_shared_from_this< ScreenCapt
 		}
 	}
 
-	// Helpers executed ONLY on controlQueue
-	void startStreamLocked( const CaptureConfig& cfg, uint64_t generation );
-	void startStreamWithContentOnControlQueue( SCShareableContent* content, const CaptureConfig& cfg, uint64_t generation );
+	// Helpers executed ONLY on controlQueue (CaptureConfig passed BY VALUE so Obj-C blocks copy safely!)
+	void startStreamLocked( CaptureConfig cfg, uint64_t generation );
+	void startStreamWithContentOnControlQueue( SCShareableContent* content, CaptureConfig cfg, uint64_t generation );
 	void stopCurrentStreamOnControlQueue( void ( ^onStopped )( void ) );
 	SCStreamConfiguration* buildStreamConfig( double logicalW, double logicalH, double backingScale, const CaptureConfig& cfg ) const;
 	void scheduleDynamicResizeIfNeeded( double contentW, double contentH, double scaleFactor, uint64_t streamGen );
@@ -466,7 +466,7 @@ void ScreenCaptureEngineImpl::stopCurrentStreamOnControlQueue( void ( ^onStopped
 }
 
 void ScreenCaptureEngineImpl::startStreamWithContentOnControlQueue(
-	SCShareableContent* content, const CaptureConfig& cfg, uint64_t generation ) {
+	SCShareableContent* content, CaptureConfig cfg, uint64_t generation ) {
 	if( !alive.load( std::memory_order_relaxed ) ||
 	    activeGeneration.load( std::memory_order_relaxed ) != generation ) {
 		return;
@@ -516,6 +516,8 @@ void ScreenCaptureEngineImpl::startStreamWithContentOnControlQueue(
 	}
 
 	SCStreamConfiguration* scConfig = buildStreamConfig( logicalW, logicalH, backingScale, cfg );
+	const size_t capW               = scConfig.width;
+	const size_t capH               = scConfig.height;
 
 	std::weak_ptr< ScreenCaptureEngineImpl > weakSelf = shared_from_this();
 	MovikSCStreamDelegate* delegate = [[MovikSCStreamDelegate alloc]
@@ -555,8 +557,8 @@ void ScreenCaptureEngineImpl::startStreamWithContentOnControlQueue(
 	lastResizeUpdate    = std::chrono::steady_clock::now();
 
 	setStage( "Starting SCStream..." );
-	log( "Calling startCapture (" + std::to_string( scConfig.width ) + "x" +
-	     std::to_string( scConfig.height ) + ", mode=" +
+	log( "Calling startCapture (" + std::to_string( capW ) + "x" +
+	     std::to_string( capH ) + ", mode=" +
 	     ( cfg.mode == CaptureMode::Display ? "Display" : "Window" ) +
 	     ", id=" + std::to_string( cfg.sourceId ) + ")" );
 
@@ -588,14 +590,14 @@ void ScreenCaptureEngineImpl::startStreamWithContentOnControlQueue(
 					self->setStage( "Stream started - waiting frame..." );
 				}
 				self->log( "SCStream started OK (" +
-				           std::to_string( scConfig.width ) + "x" +
-				           std::to_string( scConfig.height ) + ")" );
+				           std::to_string( capW ) + "x" +
+				           std::to_string( capH ) + ")" );
 			}
 		} );
 	}];
 }
 
-void ScreenCaptureEngineImpl::startStreamLocked( const CaptureConfig& cfg, uint64_t generation ) {
+void ScreenCaptureEngineImpl::startStreamLocked( CaptureConfig cfg, uint64_t generation ) {
 	if( !alive.load( std::memory_order_relaxed ) ) {
 		return;
 	}
@@ -637,6 +639,7 @@ void ScreenCaptureEngineImpl::startStreamLocked( const CaptureConfig& cfg, uint6
 	setError( "" );
 	setStage( "Resolving source..." );
 
+	const CaptureConfig cfgCopy                       = cfg;
 	std::weak_ptr< ScreenCaptureEngineImpl > weakSelf = shared_from_this();
 	stopCurrentStreamOnControlQueue( ^{
 		auto self = weakSelf.lock();
@@ -650,23 +653,23 @@ void ScreenCaptureEngineImpl::startStreamLocked( const CaptureConfig& cfg, uint6
 		// Fast path: reuse cached SCShareableContent immediately if it already contains our target!
 		if( self->cachedContent != nil ) {
 			bool foundInCache = false;
-			if( cfg.mode == CaptureMode::Window ) {
+			if( cfgCopy.mode == CaptureMode::Window ) {
 				for( SCWindow* w in self->cachedContent.windows ) {
-					if( static_cast< uint64_t >( w.windowID ) == cfg.sourceId ) {
+					if( static_cast< uint64_t >( w.windowID ) == cfgCopy.sourceId ) {
 						foundInCache = true;
 						break;
 					}
 				}
 			} else {
 				for( SCDisplay* d in self->cachedContent.displays ) {
-					if( static_cast< uint64_t >( d.displayID ) == cfg.sourceId ) {
+					if( static_cast< uint64_t >( d.displayID ) == cfgCopy.sourceId ) {
 						foundInCache = true;
 						break;
 					}
 				}
 			}
 			if( foundInCache ) {
-				self->startStreamWithContentOnControlQueue( self->cachedContent, cfg, generation );
+				self->startStreamWithContentOnControlQueue( self->cachedContent, cfgCopy, generation );
 				return;
 			}
 		}
@@ -696,7 +699,7 @@ void ScreenCaptureEngineImpl::startStreamLocked( const CaptureConfig& cfg, uint6
 					                         }
 					                         innerSelf->cachedContent = content;
 					                         innerSelf->hasPermission.store( true, std::memory_order_relaxed );
-					                         innerSelf->startStreamWithContentOnControlQueue( content, cfg, generation );
+					                         innerSelf->startStreamWithContentOnControlQueue( content, cfgCopy, generation );
 				                         } );
 			                         }];
 	} );
@@ -885,9 +888,12 @@ void ScreenCaptureEngine::startOrUpdateCapture( const CaptureConfig& config ) {
 		return;
 	}
 
+	// Copy by value BEFORE capturing in Objective-C block (blocks capture C++ references by pointer!).
+	const CaptureConfig cfgCopy = config;
+
 	{
 		std::lock_guard< std::mutex > lk( impl_->stateMutex );
-		impl_->currentConfig = config;
+		impl_->currentConfig = cfgCopy;
 	}
 
 	std::weak_ptr< ScreenCaptureEngineImpl > weakImpl = impl_;
@@ -897,13 +903,13 @@ void ScreenCaptureEngine::startOrUpdateCapture( const CaptureConfig& config ) {
 			return;
 		}
 		const bool sameRunningSource = impl->hasRunningStream && impl->activeStream != nil &&
-		                               impl->runningConfig.mode == config.mode &&
-		                               impl->runningConfig.sourceId == config.sourceId &&
-		                               config.sourceId != 0;
+		                               impl->runningConfig.mode == cfgCopy.mode &&
+		                               impl->runningConfig.sourceId == cfgCopy.sourceId &&
+		                               cfgCopy.sourceId != 0;
 		const uint64_t gen = sameRunningSource
 		                         ? impl->activeGeneration.load( std::memory_order_relaxed )
 		                         : impl->activeGeneration.fetch_add( 1, std::memory_order_acq_rel ) + 1;
-		impl->startStreamLocked( config, gen );
+		impl->startStreamLocked( cfgCopy, gen );
 	} );
 }
 
