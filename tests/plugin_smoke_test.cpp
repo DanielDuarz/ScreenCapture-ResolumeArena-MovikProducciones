@@ -86,6 +86,7 @@ bool checkGLStateClean( const char* stage ) {
 } // namespace
 
 int main( int argc, char** argv ) {
+	std::cout << std::unitbuf;
 	if( argc < 2 ) {
 		std::cerr << "Usage: " << argv[ 0 ] << " <path/to/MovikScreenCapture.bundle/Contents/MacOS/MovikScreenCapture>\n";
 		return 2;

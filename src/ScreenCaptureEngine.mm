@@ -433,12 +433,15 @@ void ScreenCaptureEngineImpl::stopCurrentStreamOnControlQueue( void ( ^onStopped
 		return;
 	}
 
+	if( onStopped == nil ) {
+		[streamToStop stopCaptureWithCompletionHandler:nil];
+		return;
+	}
+
 	dispatch_queue_t q = controlQueue;
 	[streamToStop stopCaptureWithCompletionHandler:^( NSError* _Nullable error ) {
 		(void)error;
-		if( onStopped ) {
-			dispatch_async( q, onStopped );
-		}
+		dispatch_async( q, onStopped );
 	}];
 }
 
@@ -664,12 +667,13 @@ ScreenCaptureEngine::~ScreenCaptureEngine() {
 	impl_->alive.store( false, std::memory_order_release );
 	impl_->activeGeneration.fetch_add( 1, std::memory_order_acq_rel );
 
-	// Schedule non-blocking stream shutdown on controlQueue; Impl stays alive until
-	// the block completes because the block retains `implCopy`.
+	// Drain controlQueue and sampleQueue synchronously (both are non-blocking, <50us)
+	// so no delegate/control callbacks remain in-flight after destruction.
 	auto implCopy = impl_;
-	dispatch_async( implCopy->controlQueue, ^{
+	dispatch_sync( implCopy->controlQueue, ^{
 		implCopy->stopCurrentStreamOnControlQueue( nil );
 	} );
+	dispatch_sync( implCopy->sampleQueue, ^{} );
 }
 
 void ScreenCaptureEngine::refreshSourcesAsync( bool promptPermissionIfNeeded ) {
