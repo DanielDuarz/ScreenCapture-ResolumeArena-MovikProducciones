@@ -46,11 +46,13 @@ struct CapturedFrame {
 };
 
 struct EngineSnapshot {
-	bool hasPermission      = true;
-	bool streamActive       = false;
-	bool signalLost         = false;
-	uint64_t listRevision   = 0;
-	uint64_t framesReceived = 0;
+	bool hasPermission         = true;
+	bool streamActive          = false;
+	bool signalLost            = false;
+	uint64_t listRevision      = 0;
+	uint64_t framesReceived    = 0;
+	uint64_t callbacksReceived = 0;
+	std::string streamStage;
 	std::string lastError;
 	std::vector< SourceItem > windows;
 	std::vector< SourceItem > displays;
@@ -99,6 +101,12 @@ public:
 
 	/// Total complete frames received on the current/recent stream.
 	uint64_t getFramesReceived() const;
+
+	/// Total delegate callbacks received on the current/recent stream.
+	uint64_t getCallbacksReceived() const;
+
+	/// Current lifecycle stage string for live UI feedback.
+	std::string getStreamStage() const;
 
 	/// Last diagnostic error message (empty if healthy).
 	std::string getLastError() const;

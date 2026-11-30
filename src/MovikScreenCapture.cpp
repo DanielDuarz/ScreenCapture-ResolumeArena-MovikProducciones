@@ -130,7 +130,7 @@ static CFFGLPluginInfo PluginInfo(
 	2,
 	1,
 	1,
-	1,
+	2,
 	FF_SOURCE,
 	"Native macOS Screen & Window Capture (ScreenCaptureKit + OpenGL 4.1)",
 	"Movik Producciones - Native macOS FFGL Screen & Window Capture"
@@ -252,11 +252,10 @@ FFResult MovikScreenCapture::DeInitGL() {
 }
 
 unsigned int MovikScreenCapture::Connect() {
-	isActive_        = true;
-	streamRequested_ = false;
+	isActive_ = true;
 	if( engine_ ) {
 		engine_->refreshSourcesAsync( true );
-		if( selectedSourceId_ != 0 ) {
+		if( selectedSourceId_ != 0 && !streamRequested_ ) {
 			applyCaptureConfig();
 		}
 	}
@@ -264,12 +263,11 @@ unsigned int MovikScreenCapture::Connect() {
 }
 
 unsigned int MovikScreenCapture::Disconnect() {
-	isActive_        = false;
-	streamRequested_ = false;
-	if( engine_ ) {
-		// Immediately stop capture stream when clip is ejected so idle clips use 0% GPU/CPU.
-		engine_->stopCapture();
-	}
+	isActive_ = false;
+	// Do NOT kill the SCStream immediately on Disconnect(): Resolume frequently
+	// disconnects/reconnects clip instances during thumbnail previews and edits,
+	// which would abort async SCStream startup mid-flight. Stream stops cleanly
+	// when Source is set to None or on DeInitGL().
 	return FF_SUCCESS;
 }
 
@@ -447,7 +445,9 @@ void MovikScreenCapture::updateStatusText( bool force ) {
 		} else {
 			const uint64_t frames = engine_->getFramesReceived();
 			if( frames == 0 ) {
-				nextStatus = "Starting capture (id=" + std::to_string( selectedSourceId_ ) + ")...";
+				const uint64_t cbs = engine_->getCallbacksReceived();
+				nextStatus         = engine_->getStreamStage() + " (id=" + std::to_string( selectedSourceId_ ) +
+				             ", cb=" + std::to_string( cbs ) + ")";
 			} else {
 				nextStatus = "Live " + std::to_string( texWidth_ ) + "x" + std::to_string( texHeight_ ) +
 				             " (" + std::to_string( frames ) + " frames)";
@@ -511,9 +511,7 @@ void MovikScreenCapture::syncSourceDropdownFromEngine() {
 			matchedIndex      = requestedIdx;
 			selectedSourceId_ = activeItems_[ static_cast< size_t >( requestedIdx - 1 ) ].id;
 			streamRequested_  = false;
-			if( isActive_ ) {
-				applyCaptureConfig();
-			}
+			applyCaptureConfig();
 		}
 	}
 
@@ -529,7 +527,7 @@ void MovikScreenCapture::syncSourceDropdownFromEngine() {
 }
 
 void MovikScreenCapture::applyCaptureConfig() {
-	if( !engine_ || !isActive_ ) {
+	if( !engine_ ) {
 		return;
 	}
 
@@ -566,8 +564,8 @@ FFResult MovikScreenCapture::ProcessOpenGL( ProcessOpenGLStruct* pGL ) {
 		syncSourceDropdownFromEngine();
 	}
 
-	// Ensure capture starts if a source was selected before Connect() or list load.
-	if( engine_ && isActive_ && selectedSourceId_ != 0 && !streamRequested_ ) {
+	// Ensure capture starts if a source was selected before list load.
+	if( engine_ && selectedSourceId_ != 0 && !streamRequested_ ) {
 		applyCaptureConfig();
 	}
 
