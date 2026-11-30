@@ -19,8 +19,8 @@
 
 namespace movik {
 
-struct ScreenCaptureEngine::Impl : public std::enable_shared_from_this< ScreenCaptureEngine::Impl > {
-	explicit Impl( LogCallback logCb ) : logger( std::move( logCb ) ) {
+struct ScreenCaptureEngineImpl : public std::enable_shared_from_this< ScreenCaptureEngineImpl > {
+	explicit ScreenCaptureEngineImpl( ScreenCaptureEngine::LogCallback logCb ) : logger( std::move( logCb ) ) {
 		dispatch_queue_attr_t controlAttr = dispatch_queue_attr_make_with_qos_class(
 			DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0 );
 		controlQueue = dispatch_queue_create( "com.movik.screencapture.control", controlAttr );
@@ -30,7 +30,7 @@ struct ScreenCaptureEngine::Impl : public std::enable_shared_from_this< ScreenCa
 		sampleQueue = dispatch_queue_create( "com.movik.screencapture.frames", frameAttr );
 	}
 
-	~Impl() {
+	~ScreenCaptureEngineImpl() {
 		os_unfair_lock_lock( &frameLock );
 		if( stagedBuffer != nullptr ) {
 			CVPixelBufferRelease( stagedBuffer );
@@ -51,7 +51,7 @@ struct ScreenCaptureEngine::Impl : public std::enable_shared_from_this< ScreenCa
 	SCStreamConfiguration* buildStreamConfig( double logicalW, double logicalH, double backingScale, const CaptureConfig& cfg ) const;
 	void scheduleDynamicResizeIfNeeded( double contentW, double contentH, double scaleFactor, uint64_t streamGen );
 
-	LogCallback logger;
+	ScreenCaptureEngine::LogCallback logger;
 	dispatch_queue_t controlQueue = nullptr;
 	dispatch_queue_t sampleQueue  = nullptr;
 
@@ -91,19 +91,19 @@ struct ScreenCaptureEngine::Impl : public std::enable_shared_from_this< ScreenCa
 } // namespace movik
 
 // -----------------------------------------------------------------------------
-// Objective-C Delegate bridging ScreenCaptureKit callbacks to Impl
+// Objective-C Delegate bridging ScreenCaptureKit callbacks to ScreenCaptureEngineImpl
 // -----------------------------------------------------------------------------
 @interface MovikSCStreamDelegate : NSObject < SCStreamOutput, SCStreamDelegate >
 @property ( nonatomic, assign ) uint64_t streamGeneration;
-- ( instancetype )initWithImpl:( std::weak_ptr< movik::ScreenCaptureEngine::Impl > )impl
+- ( instancetype )initWithImpl:( std::weak_ptr< movik::ScreenCaptureEngineImpl > )impl
                     generation:( uint64_t )generation;
 @end
 
 @implementation MovikSCStreamDelegate {
-	std::weak_ptr< movik::ScreenCaptureEngine::Impl > _weakImpl;
+	std::weak_ptr< movik::ScreenCaptureEngineImpl > _weakImpl;
 }
 
-- ( instancetype )initWithImpl:( std::weak_ptr< movik::ScreenCaptureEngine::Impl > )impl
+- ( instancetype )initWithImpl:( std::weak_ptr< movik::ScreenCaptureEngineImpl > )impl
                     generation:( uint64_t )generation {
 	self = [super init];
 	if( self ) {
@@ -130,7 +130,7 @@ struct ScreenCaptureEngine::Impl : public std::enable_shared_from_this< ScreenCa
 	}
 
 	// Inspect frame attachments: only accept complete frames so idle/suspended packets never flash black.
-	CFArrayRef attachments = CMSampleBufferGetSampleBufferAttachmentsArray( sampleBuffer, false );
+	CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray( sampleBuffer, false );
 	if( attachments == nullptr || CFArrayGetCount( attachments ) == 0 ) {
 		return;
 	}
@@ -345,7 +345,7 @@ size_t clampEvenDim( double value, size_t minVal, size_t maxVal ) {
 // -----------------------------------------------------------------------------
 // Impl methods (run on controlQueue)
 // -----------------------------------------------------------------------------
-SCStreamConfiguration* ScreenCaptureEngine::Impl::buildStreamConfig(
+SCStreamConfiguration* ScreenCaptureEngineImpl::buildStreamConfig(
 	double logicalW, double logicalH, double backingScale, const CaptureConfig& cfg ) const {
 
 	SCStreamConfiguration* scConfig = [[SCStreamConfiguration alloc] init];
@@ -405,7 +405,7 @@ SCStreamConfiguration* ScreenCaptureEngine::Impl::buildStreamConfig(
 	return scConfig;
 }
 
-void ScreenCaptureEngine::Impl::stopCurrentStreamOnControlQueue( void ( ^onStopped )( void ) ) {
+void ScreenCaptureEngineImpl::stopCurrentStreamOnControlQueue( void ( ^onStopped )( void ) ) {
 	SCStream* streamToStop = activeStream;
 	activeStream           = nil;
 	activeDelegate         = nil;
@@ -428,7 +428,7 @@ void ScreenCaptureEngine::Impl::stopCurrentStreamOnControlQueue( void ( ^onStopp
 	}];
 }
 
-void ScreenCaptureEngine::Impl::startStreamLocked( const CaptureConfig& cfg, uint64_t generation ) {
+void ScreenCaptureEngineImpl::startStreamLocked( const CaptureConfig& cfg, uint64_t generation ) {
 	if( !alive.load( std::memory_order_relaxed ) ) {
 		return;
 	}
@@ -463,7 +463,7 @@ void ScreenCaptureEngine::Impl::startStreamLocked( const CaptureConfig& cfg, uin
 	}
 
 	// Otherwise stop previous stream and start a fresh one for the new source.
-	std::weak_ptr< Impl > weakSelf = shared_from_this();
+	std::weak_ptr< ScreenCaptureEngineImpl > weakSelf = shared_from_this();
 	stopCurrentStreamOnControlQueue( ^{
 		auto self = weakSelf.lock();
 		if( !self || !self->alive.load( std::memory_order_relaxed ) ) {
@@ -598,9 +598,9 @@ void ScreenCaptureEngine::Impl::startStreamLocked( const CaptureConfig& cfg, uin
 	} );
 }
 
-void ScreenCaptureEngine::Impl::scheduleDynamicResizeIfNeeded(
+void ScreenCaptureEngineImpl::scheduleDynamicResizeIfNeeded(
 	double contentW, double contentH, double scaleFactor, uint64_t streamGen ) {
-	std::weak_ptr< Impl > weakSelf = shared_from_this();
+	std::weak_ptr< ScreenCaptureEngineImpl > weakSelf = shared_from_this();
 	dispatch_async( controlQueue, ^{
 		auto self = weakSelf.lock();
 		if( !self || !self->alive.load( std::memory_order_relaxed ) ) {
@@ -636,7 +636,7 @@ void ScreenCaptureEngine::Impl::scheduleDynamicResizeIfNeeded(
 // Public ScreenCaptureEngine API
 // -----------------------------------------------------------------------------
 ScreenCaptureEngine::ScreenCaptureEngine( LogCallback logger )
-	: impl_( std::make_shared< Impl >( std::move( logger ) ) ) {}
+	: impl_( std::make_shared< ScreenCaptureEngineImpl >( std::move( logger ) ) ) {}
 
 ScreenCaptureEngine::~ScreenCaptureEngine() {
 	if( !impl_ ) {
@@ -671,7 +671,7 @@ void ScreenCaptureEngine::refreshSourcesAsync( bool promptPermissionIfNeeded ) {
 	}
 
 	impl_->hasPermission.store( true, std::memory_order_relaxed );
-	std::weak_ptr< Impl > weakImpl = impl_;
+	std::weak_ptr< ScreenCaptureEngineImpl > weakImpl = impl_;
 	const pid_t selfPid            = getpid();
 
 	[SCShareableContent
@@ -787,7 +787,7 @@ void ScreenCaptureEngine::startOrUpdateCapture( const CaptureConfig& config ) {
 
 	// Only bump generation if source changed or stopping; keep same generation for in-place updates
 	// unless stream isn't running yet.
-	std::weak_ptr< Impl > weakImpl = impl_;
+	std::weak_ptr< ScreenCaptureEngineImpl > weakImpl = impl_;
 	dispatch_async( impl_->controlQueue, ^{
 		auto impl = weakImpl.lock();
 		if( !impl || !impl->alive.load( std::memory_order_relaxed ) ) {
@@ -809,7 +809,7 @@ void ScreenCaptureEngine::stopCapture() {
 		return;
 	}
 	impl_->activeGeneration.fetch_add( 1, std::memory_order_acq_rel );
-	std::weak_ptr< Impl > weakImpl = impl_;
+	std::weak_ptr< ScreenCaptureEngineImpl > weakImpl = impl_;
 	dispatch_async( impl_->controlQueue, ^{
 		auto impl = weakImpl.lock();
 		if( !impl ) {

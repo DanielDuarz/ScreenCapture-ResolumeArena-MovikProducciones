@@ -48,8 +48,10 @@ add_library(MovikScreenCapture MODULE
     src/MovikScreenCapture.cpp
 )
 
-target_include_directories(MovikScreenCapture PRIVATE
+target_include_directories(MovikScreenCapture SYSTEM PRIVATE
     ${ffgl_sdk_SOURCE_DIR}/source/lib
+)
+target_include_directories(MovikScreenCapture PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 

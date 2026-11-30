@@ -96,8 +96,7 @@ public:
 	bool isSignalLost() const;
 
 private:
-	struct Impl;
-	std::shared_ptr< Impl > impl_;
+	std::shared_ptr< struct ScreenCaptureEngineImpl > impl_;
 };
 
 } // namespace movik
