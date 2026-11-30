@@ -37,7 +37,7 @@ struct CaptureConfig {
 };
 
 struct CapturedFrame {
-	// Retained CVPixelBufferRef backed by an IOSurfaceRef (kCVPixelFormatType_32BGRA).
+	// Retained CVPixelBufferRef (kCVPixelFormatType_32BGRA) in unified memory.
 	// Ownership transfers to caller, which MUST call CVPixelBufferRelease when done.
 	CVPixelBufferRef pixelBuffer = nullptr;
 	uint32_t width               = 0;
@@ -46,15 +46,17 @@ struct CapturedFrame {
 };
 
 struct EngineSnapshot {
-	bool hasPermission    = true;
-	bool streamActive     = false;
-	bool signalLost       = false;
-	uint64_t listRevision = 0;
+	bool hasPermission      = true;
+	bool streamActive       = false;
+	bool signalLost         = false;
+	uint64_t listRevision   = 0;
+	uint64_t framesReceived = 0;
+	std::string lastError;
 	std::vector< SourceItem > windows;
 	std::vector< SourceItem > displays;
 };
 
-/// Asynchronous, zero-copy macOS ScreenCaptureKit engine.
+/// Asynchronous macOS ScreenCaptureKit engine.
 /// All public methods are non-blocking and safe to call from Resolume's
 /// OpenGL / UI thread without ever stalling the render loop.
 class ScreenCaptureEngine {
@@ -78,7 +80,7 @@ public:
 	/// Stops any active capture stream asynchronously (non-blocking).
 	void stopCapture();
 
-	/// Non-blocking check for a newer GPU-backed frame.
+	/// Non-blocking check for a newer captured frame.
 	/// Returns true and populates `outFrame` (with a retained CVPixelBufferRef)
 	/// only when a newer frame than `lastSequence` is available.
 	bool acquireLatestFrame( uint64_t lastSequence, CapturedFrame& outFrame );
@@ -94,6 +96,12 @@ public:
 
 	/// Returns true if the last active stream stopped unexpectedly (e.g. window closed).
 	bool isSignalLost() const;
+
+	/// Total complete frames received on the current/recent stream.
+	uint64_t getFramesReceived() const;
+
+	/// Last diagnostic error message (empty if healthy).
+	std::string getLastError() const;
 
 private:
 	std::shared_ptr< struct ScreenCaptureEngineImpl > impl_;

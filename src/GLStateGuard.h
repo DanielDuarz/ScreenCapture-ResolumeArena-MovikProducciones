@@ -14,9 +14,13 @@ public:
 		glGetIntegerv( GL_CURRENT_PROGRAM, &prevProgram_ );
 		glGetIntegerv( GL_VERTEX_ARRAY_BINDING, &prevVao_ );
 		glGetIntegerv( GL_ARRAY_BUFFER_BINDING, &prevArrayBuffer_ );
+		glGetIntegerv( GL_PIXEL_UNPACK_BUFFER_BINDING, &prevPixelUnpackBuffer_ );
+		glGetIntegerv( GL_UNPACK_ALIGNMENT, &prevUnpackAlignment_ );
+		glGetIntegerv( GL_UNPACK_ROW_LENGTH, &prevUnpackRowLength_ );
 		glGetIntegerv( GL_ACTIVE_TEXTURE, &prevActiveTexture_ );
 
 		glActiveTexture( GL_TEXTURE0 );
+		glGetIntegerv( GL_TEXTURE_BINDING_2D, &prevTex2D0_ );
 		glGetIntegerv( GL_TEXTURE_BINDING_RECTANGLE, &prevTexRect0_ );
 
 		prevBlend_       = glIsEnabled( GL_BLEND );
@@ -30,8 +34,12 @@ public:
 		glUseProgram( static_cast< GLuint >( prevProgram_ ) );
 		glBindVertexArray( static_cast< GLuint >( prevVao_ ) );
 		glBindBuffer( GL_ARRAY_BUFFER, static_cast< GLuint >( prevArrayBuffer_ ) );
+		glBindBuffer( GL_PIXEL_UNPACK_BUFFER, static_cast< GLuint >( prevPixelUnpackBuffer_ ) );
+		glPixelStorei( GL_UNPACK_ALIGNMENT, prevUnpackAlignment_ );
+		glPixelStorei( GL_UNPACK_ROW_LENGTH, prevUnpackRowLength_ );
 
 		glActiveTexture( GL_TEXTURE0 );
+		glBindTexture( GL_TEXTURE_2D, static_cast< GLuint >( prevTex2D0_ ) );
 		glBindTexture( GL_TEXTURE_RECTANGLE, static_cast< GLuint >( prevTexRect0_ ) );
 		glActiveTexture( static_cast< GLenum >( prevActiveTexture_ ) );
 
@@ -57,7 +65,11 @@ private:
 	GLint prevProgram_            = 0;
 	GLint prevVao_                = 0;
 	GLint prevArrayBuffer_        = 0;
+	GLint prevPixelUnpackBuffer_  = 0;
+	GLint prevUnpackAlignment_    = 4;
+	GLint prevUnpackRowLength_    = 0;
 	GLint prevActiveTexture_      = GL_TEXTURE0;
+	GLint prevTex2D0_             = 0;
 	GLint prevTexRect0_           = 0;
 	GLboolean prevBlend_          = GL_FALSE;
 	GLboolean prevDepthTest_      = GL_FALSE;

@@ -1,12 +1,11 @@
 #include "MovikScreenCapture.h"
 #include "GLStateGuard.h"
 
-#include <IOSurface/IOSurface.h>
-#include <OpenGL/OpenGL.h>
 #include <OpenGL/gl3.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -17,6 +16,7 @@ enum ParamID : FFUInt32 {
 	PT_CAPTURE_MODE = 0,
 	PT_SOURCE,
 	PT_REFRESH,
+	PT_STATUS,
 
 	PT_SHOW_CURSOR,
 	PT_FRAME_RATE,
@@ -43,7 +43,7 @@ void main() {
 )GLSL";
 
 static const char* kFragmentShaderSrc = R"GLSL(#version 410 core
-uniform sampler2DRect uCaptureTex;
+uniform sampler2D uCaptureTex;
 uniform vec2 uTexSize;
 uniform vec2 uViewportSize;
 uniform vec4 uCrop;      // (left, right, top, bottom) in [0.0, 0.49]
@@ -92,9 +92,11 @@ void main() {
 		return;
 	}
 
-	vec2 srcNorm    = cropMin + localUV * cropSize;
-	vec2 texelCoord = clamp(srcNorm * uTexSize, vec2(0.5), uTexSize - vec2(0.5));
-	fragColor       = texture(uCaptureTex, texelCoord);
+	vec2 srcUV = clamp(cropMin + localUV * cropSize, vec2(0.0), vec2(1.0));
+	vec4 c     = texture(uCaptureTex, srcUV);
+	// Force opaque alpha inside the captured content rect so BGRX frames (where
+	// macOS leaves the alpha byte at 0x00) always composite visibly in Resolume.
+	fragColor  = vec4(c.rgb, 1.0);
 }
 )GLSL";
 
@@ -128,9 +130,9 @@ static CFFGLPluginInfo PluginInfo(
 	2,
 	1,
 	1,
-	0,
+	1,
 	FF_SOURCE,
-	"Zero-copy macOS Screen & Window Capture (ScreenCaptureKit + IOSurface)",
+	"Native macOS Screen & Window Capture (ScreenCaptureKit + OpenGL 4.1)",
 	"Movik Producciones - Native macOS FFGL Screen & Window Capture"
 );
 
@@ -150,6 +152,9 @@ MovikScreenCapture::MovikScreenCapture() : CFFGLPlugin( false ) {
 
 	SetParamInfof( PT_REFRESH, "Refresh Sources", FF_TYPE_EVENT );
 	SetParamGroup( PT_REFRESH, "Source" );
+
+	SetParamInfo( PT_STATUS, "Status", FF_TYPE_TEXT, statusText_.c_str() );
+	SetParamGroup( PT_STATUS, "Source" );
 
 	// --- Group: Capture ---
 	SetParamInfo( PT_SHOW_CURSOR, "Show Cursor", FF_TYPE_BOOLEAN, showCursorParam_ );
@@ -201,7 +206,6 @@ MovikScreenCapture::~MovikScreenCapture() {
 		engine_->stopCapture();
 		engine_.reset();
 	}
-	releaseBoundFrame();
 }
 
 FFResult MovikScreenCapture::InitGL( const FFGLViewportStruct* vp ) {
@@ -223,18 +227,21 @@ FFResult MovikScreenCapture::InitGL( const FFGLViewportStruct* vp ) {
 		} );
 	}
 
-	// Non-intrusive initial enumeration (does not pop permission dialog until Connect/Refresh).
 	engine_->refreshSourcesAsync( false );
 	return FF_SUCCESS;
 }
 
 FFResult MovikScreenCapture::DeInitGL() {
-	isActive_ = false;
+	isActive_        = false;
+	streamRequested_ = false;
+	hasValidTexture_ = false;
+	texWidth_        = 0;
+	texHeight_       = 0;
+
 	if( engine_ ) {
 		engine_->stopCapture();
 		engine_.reset();
 	}
-	releaseBoundFrame();
 
 	if( glInitialized_ ) {
 		GLStateGuard guard;
@@ -245,7 +252,8 @@ FFResult MovikScreenCapture::DeInitGL() {
 }
 
 unsigned int MovikScreenCapture::Connect() {
-	isActive_ = true;
+	isActive_        = true;
+	streamRequested_ = false;
 	if( engine_ ) {
 		engine_->refreshSourcesAsync( true );
 		if( selectedSourceId_ != 0 ) {
@@ -256,7 +264,8 @@ unsigned int MovikScreenCapture::Connect() {
 }
 
 unsigned int MovikScreenCapture::Disconnect() {
-	isActive_ = false;
+	isActive_        = false;
+	streamRequested_ = false;
 	if( engine_ ) {
 		// Immediately stop capture stream when clip is ejected so idle clips use 0% GPU/CPU.
 		engine_->stopCapture();
@@ -301,8 +310,8 @@ bool MovikScreenCapture::compileRenderPipeline() {
 	locHasTexture_   = glGetUniformLocation( program_, "uHasTexture" );
 
 	// Fullscreen triangle strip:
-	// NDC (-1, -1) is bottom-left of Resolume output -> maps to IOSurface bottom-left UV (0, 1).
-	// NDC (-1, +1) is top-left of Resolume output    -> maps to IOSurface top-left    UV (0, 0).
+	// NDC (-1, -1) is bottom-left of Resolume output -> maps to top-down CVPixelBuffer bottom-left UV (0, 1).
+	// NDC (-1, +1) is top-left of Resolume output    -> maps to top-down CVPixelBuffer top-left    UV (0, 0).
 	static const GLfloat kQuadVertices[] = {
 		// pos.x, pos.y, uv.x, uv.y
 		-1.0f, -1.0f, 0.0f, 1.0f,
@@ -325,11 +334,11 @@ bool MovikScreenCapture::compileRenderPipeline() {
 
 	glGenTextures( 1, &captureTex_ );
 	glActiveTexture( GL_TEXTURE0 );
-	glBindTexture( GL_TEXTURE_RECTANGLE, captureTex_ );
-	glTexParameteri( GL_TEXTURE_RECTANGLE, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
-	glTexParameteri( GL_TEXTURE_RECTANGLE, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
-	glTexParameteri( GL_TEXTURE_RECTANGLE, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
-	glTexParameteri( GL_TEXTURE_RECTANGLE, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+	glBindTexture( GL_TEXTURE_2D, captureTex_ );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
 
 	return true;
 }
@@ -353,14 +362,59 @@ void MovikScreenCapture::destroyRenderPipeline() {
 	}
 }
 
-void MovikScreenCapture::releaseBoundFrame() {
-	if( boundPixelBuffer_ != nullptr ) {
-		CVPixelBufferRelease( boundPixelBuffer_ );
-		boundPixelBuffer_ = nullptr;
+bool MovikScreenCapture::uploadFrameToTexture( const CapturedFrame& frame ) {
+	if( frame.pixelBuffer == nullptr || frame.width == 0 || frame.height == 0 || captureTex_ == 0 ) {
+		return false;
 	}
-	boundWidth_      = 0;
-	boundHeight_     = 0;
-	hasValidTexture_ = false;
+
+	const CVReturn lockRes = CVPixelBufferLockBaseAddress( frame.pixelBuffer, kCVPixelBufferLock_ReadOnly );
+	if( lockRes != kCVReturnSuccess ) {
+		FFGLLog::LogToHost( "[MovikScreenCapture] CVPixelBufferLockBaseAddress failed" );
+		return false;
+	}
+
+	const void* baseAddr = CVPixelBufferGetBaseAddress( frame.pixelBuffer );
+	const size_t bpr     = CVPixelBufferGetBytesPerRow( frame.pixelBuffer );
+	bool ok              = false;
+
+	if( baseAddr != nullptr && bpr >= static_cast< size_t >( frame.width ) * 4 ) {
+		glBindBuffer( GL_PIXEL_UNPACK_BUFFER, 0 );
+		glPixelStorei( GL_UNPACK_ALIGNMENT, 4 );
+		glPixelStorei( GL_UNPACK_ROW_LENGTH, static_cast< GLint >( bpr / 4 ) );
+
+		glActiveTexture( GL_TEXTURE0 );
+		glBindTexture( GL_TEXTURE_2D, captureTex_ );
+
+		if( frame.width != texWidth_ || frame.height != texHeight_ ) {
+			glTexImage2D(
+				GL_TEXTURE_2D,
+				0,
+				GL_RGBA8,
+				static_cast< GLsizei >( frame.width ),
+				static_cast< GLsizei >( frame.height ),
+				0,
+				GL_BGRA,
+				GL_UNSIGNED_INT_8_8_8_8_REV,
+				baseAddr );
+			texWidth_  = frame.width;
+			texHeight_ = frame.height;
+		} else {
+			glTexSubImage2D(
+				GL_TEXTURE_2D,
+				0,
+				0,
+				0,
+				static_cast< GLsizei >( frame.width ),
+				static_cast< GLsizei >( frame.height ),
+				GL_BGRA,
+				GL_UNSIGNED_INT_8_8_8_8_REV,
+				baseAddr );
+		}
+		ok = true;
+	}
+
+	CVPixelBufferUnlockBaseAddress( frame.pixelBuffer, kCVPixelBufferLock_ReadOnly );
+	return ok;
 }
 
 int MovikScreenCapture::selectedFpsValue() const {
@@ -372,6 +426,39 @@ int MovikScreenCapture::selectedFpsValue() const {
 		return 60;
 	}
 	return 120;
+}
+
+void MovikScreenCapture::updateStatusText( bool force ) {
+	const auto now = std::chrono::steady_clock::now();
+	if( !force && std::chrono::duration_cast< std::chrono::milliseconds >( now - lastStatusUpdate_ ).count() < 500 ) {
+		return;
+	}
+	lastStatusUpdate_ = now;
+
+	std::string nextStatus;
+	if( !engine_ ) {
+		nextStatus = "Idle";
+	} else {
+		const std::string err = engine_->getLastError();
+		if( !err.empty() ) {
+			nextStatus = "Error: " + err;
+		} else if( selectedSourceId_ == 0 ) {
+			nextStatus = "Idle - Select a source (" + std::to_string( activeItems_.size() ) + " available)";
+		} else {
+			const uint64_t frames = engine_->getFramesReceived();
+			if( frames == 0 ) {
+				nextStatus = "Starting capture (id=" + std::to_string( selectedSourceId_ ) + ")...";
+			} else {
+				nextStatus = "Live " + std::to_string( texWidth_ ) + "x" + std::to_string( texHeight_ ) +
+				             " (" + std::to_string( frames ) + " frames)";
+			}
+		}
+	}
+
+	if( nextStatus != statusText_ ) {
+		statusText_ = std::move( nextStatus );
+		RaiseParamEvent( PT_STATUS, FF_EVENT_FLAG_VALUE );
+	}
 }
 
 void MovikScreenCapture::syncSourceDropdownFromEngine() {
@@ -394,8 +481,10 @@ void MovikScreenCapture::syncSourceDropdownFromEngine() {
 		activeItems_.clear();
 		selectedSourceId_ = 0;
 		sourceIndexParam_ = 0.0f;
+		streamRequested_  = false;
 		SetParamElements( PT_SOURCE, std::move( names ), values, true );
 		RaiseParamEvent( PT_SOURCE, FF_EVENT_FLAG_VALUE );
+		updateStatusText( true );
 		return;
 	}
 
@@ -421,6 +510,7 @@ void MovikScreenCapture::syncSourceDropdownFromEngine() {
 		if( requestedIdx >= 1 && static_cast< size_t >( requestedIdx ) <= activeItems_.size() ) {
 			matchedIndex      = requestedIdx;
 			selectedSourceId_ = activeItems_[ static_cast< size_t >( requestedIdx - 1 ) ].id;
+			streamRequested_  = false;
 			if( isActive_ ) {
 				applyCaptureConfig();
 			}
@@ -435,6 +525,7 @@ void MovikScreenCapture::syncSourceDropdownFromEngine() {
 	if( valueChanged ) {
 		RaiseParamEvent( PT_SOURCE, FF_EVENT_FLAG_VALUE );
 	}
+	updateStatusText( true );
 }
 
 void MovikScreenCapture::applyCaptureConfig() {
@@ -457,7 +548,9 @@ void MovikScreenCapture::applyCaptureConfig() {
 		cfg.resolutionMode = ResolutionMode::Native1x;
 	}
 
+	streamRequested_ = ( cfg.sourceId != 0 );
 	engine_->startOrUpdateCapture( cfg );
+	updateStatusText( true );
 }
 
 FFResult MovikScreenCapture::ProcessOpenGL( ProcessOpenGLStruct* pGL ) {
@@ -473,43 +566,25 @@ FFResult MovikScreenCapture::ProcessOpenGL( ProcessOpenGLStruct* pGL ) {
 		syncSourceDropdownFromEngine();
 	}
 
-	// Non-blocking zero-copy IOSurface -> OpenGL texture binding.
+	// Ensure capture starts if a source was selected before Connect() or list load.
+	if( engine_ && isActive_ && selectedSourceId_ != 0 && !streamRequested_ ) {
+		applyCaptureConfig();
+	}
+
+	// Non-blocking unified-memory frame upload into GL_TEXTURE_2D.
 	if( engine_ && selectedSourceId_ != 0 ) {
 		CapturedFrame nextFrame;
 		if( engine_->acquireLatestFrame( lastFrameSequence_, nextFrame ) ) {
-			IOSurfaceRef surface = CVPixelBufferGetIOSurface( nextFrame.pixelBuffer );
-			CGLContextObj cglCtx = CGLGetCurrentContext();
-
-			if( surface != nullptr && cglCtx != nullptr && nextFrame.width > 0 && nextFrame.height > 0 ) {
-				glActiveTexture( GL_TEXTURE0 );
-				glBindTexture( GL_TEXTURE_RECTANGLE, captureTex_ );
-
-				const CGLError cglErr = CGLTexImageIOSurface2D(
-					cglCtx,
-					GL_TEXTURE_RECTANGLE,
-					GL_RGBA,
-					static_cast< GLsizei >( nextFrame.width ),
-					static_cast< GLsizei >( nextFrame.height ),
-					GL_BGRA,
-					GL_UNSIGNED_INT_8_8_8_8_REV,
-					surface,
-					0 );
-
-				if( cglErr == kCGLNoError ) {
-					releaseBoundFrame();
-					boundPixelBuffer_  = nextFrame.pixelBuffer;
-					boundWidth_        = nextFrame.width;
-					boundHeight_       = nextFrame.height;
-					lastFrameSequence_ = nextFrame.sequence;
-					hasValidTexture_   = true;
-				} else {
-					CVPixelBufferRelease( nextFrame.pixelBuffer );
-				}
-			} else {
-				CVPixelBufferRelease( nextFrame.pixelBuffer );
+			if( uploadFrameToTexture( nextFrame ) ) {
+				lastFrameSequence_ = nextFrame.sequence;
+				hasValidTexture_   = true;
 			}
+			// Always release pixelBuffer immediately so ScreenCaptureKit's buffer pool never stalls!
+			CVPixelBufferRelease( nextFrame.pixelBuffer );
 		}
 	}
+
+	updateStatusText( false );
 
 	const bool holdLastFrame = ( std::lround( onSignalLostParam_ ) == 1 );
 	const bool signalLost    = ( engine_ && engine_->isSignalLost() );
@@ -526,10 +601,10 @@ FFResult MovikScreenCapture::ProcessOpenGL( ProcessOpenGLStruct* pGL ) {
 
 	glUseProgram( program_ );
 	glActiveTexture( GL_TEXTURE0 );
-	glBindTexture( GL_TEXTURE_RECTANGLE, shouldShowTex ? captureTex_ : 0 );
+	glBindTexture( GL_TEXTURE_2D, shouldShowTex ? captureTex_ : 0 );
 
 	glUniform1i( locCaptureTex_, 0 );
-	glUniform2f( locTexSize_, static_cast< float >( boundWidth_ ), static_cast< float >( boundHeight_ ) );
+	glUniform2f( locTexSize_, static_cast< float >( texWidth_ ), static_cast< float >( texHeight_ ) );
 	glUniform2f( locViewportSize_, vpW, vpH );
 	glUniform4f( locCrop_, cropLeftParam_, cropRightParam_, cropTopParam_, cropBottomParam_ );
 	glUniform1i( locFitMode_, static_cast< int >( std::lround( fitModeParam_ ) ) );
@@ -549,9 +624,10 @@ FFResult MovikScreenCapture::SetFloatParameter( unsigned int index, float value 
 			captureModeParam_ = clamped;
 			selectedSourceId_ = 0;
 			sourceIndexParam_ = 0.0f;
+			streamRequested_  = false;
+			hasValidTexture_  = false;
 			if( engine_ ) {
 				engine_->stopCapture();
-				releaseBoundFrame();
 				syncSourceDropdownFromEngine();
 				engine_->refreshSourcesAsync( true );
 			}
@@ -564,14 +640,24 @@ FFResult MovikScreenCapture::SetFloatParameter( unsigned int index, float value 
 		uint64_t newId    = 0;
 		if( idx >= 1 && static_cast< size_t >( idx ) <= activeItems_.size() ) {
 			newId = activeItems_[ static_cast< size_t >( idx - 1 ) ].id;
+			FFGLLog::LogToHost( ( "[MovikScreenCapture] Selected source #" + std::to_string( idx ) + ": " +
+			                      activeItems_[ static_cast< size_t >( idx - 1 ) ].label +
+			                      " (id=" + std::to_string( newId ) + ")" )
+			                        .c_str() );
+		} else {
+			FFGLLog::LogToHost( ( "[MovikScreenCapture] PT_SOURCE set to value=" + std::to_string( value ) +
+			                      " (idx=" + std::to_string( idx ) + ", items=" + std::to_string( activeItems_.size() ) + ")" )
+			                        .c_str() );
 		}
 		if( newId != selectedSourceId_ ) {
 			selectedSourceId_ = newId;
+			streamRequested_  = false;
+			hasValidTexture_  = false;
 			if( selectedSourceId_ == 0 ) {
 				if( engine_ ) {
 					engine_->stopCapture();
 				}
-				releaseBoundFrame();
+				updateStatusText( true );
 			} else {
 				applyCaptureConfig();
 			}
@@ -653,6 +739,27 @@ float MovikScreenCapture::GetFloatParameter( unsigned int index ) {
 	case PT_CROP_BOTTOM:    return cropBottomParam_;
 	default:                return 0.0f;
 	}
+}
+
+FFResult MovikScreenCapture::SetTextParameter( unsigned int index, const char* value ) {
+	(void)value;
+	if( index == PT_STATUS ) {
+		// Read-only status field; return FF_SUCCESS so Resolume instantiation succeeds cleanly.
+		return FF_SUCCESS;
+	}
+	return FF_FAIL;
+}
+
+char* MovikScreenCapture::GetTextParameter( unsigned int index ) {
+	static char statusBuf[ 256 ];
+	if( index == PT_STATUS ) {
+		const size_t len = std::min( statusText_.size(), sizeof( statusBuf ) - 1 );
+		std::memcpy( statusBuf, statusText_.data(), len );
+		statusBuf[ len ] = '\0';
+		return statusBuf;
+	}
+	statusBuf[ 0 ] = '\0';
+	return statusBuf;
 }
 
 } // namespace movik

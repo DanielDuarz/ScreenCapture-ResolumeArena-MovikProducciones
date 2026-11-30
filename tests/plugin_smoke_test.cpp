@@ -61,19 +61,23 @@ bool createHeadlessGL41Context( CGLContextObj& outCtx ) {
 }
 
 bool checkGLStateClean( const char* stage ) {
-	GLint prog = -1, vao = -1, vbo = -1, activeTex = -1, texRect = -1;
+	GLint prog = -1, vao = -1, vbo = -1, activeTex = -1, tex2d = -1, texRect = -1, rowLen = -1;
 	glGetIntegerv( GL_CURRENT_PROGRAM, &prog );
 	glGetIntegerv( GL_VERTEX_ARRAY_BINDING, &vao );
 	glGetIntegerv( GL_ARRAY_BUFFER_BINDING, &vbo );
 	glGetIntegerv( GL_ACTIVE_TEXTURE, &activeTex );
+	glGetIntegerv( GL_UNPACK_ROW_LENGTH, &rowLen );
 	glActiveTexture( GL_TEXTURE0 );
+	glGetIntegerv( GL_TEXTURE_BINDING_2D, &tex2d );
 	glGetIntegerv( GL_TEXTURE_BINDING_RECTANGLE, &texRect );
 
 	GLenum glErr = glGetError();
-	if( glErr != GL_NO_ERROR || prog != 0 || vao != 0 || vbo != 0 || activeTex != GL_TEXTURE0 || texRect != 0 ) {
+	if( glErr != GL_NO_ERROR || prog != 0 || vao != 0 || vbo != 0 || activeTex != GL_TEXTURE0 ||
+	    tex2d != 0 || texRect != 0 || rowLen != 0 ) {
 		std::cerr << "FAIL [" << stage << "] GL state dirty: err=" << glErr
 		          << " prog=" << prog << " vao=" << vao << " vbo=" << vbo
-		          << " activeTex=" << activeTex << " texRect=" << texRect << "\n";
+		          << " activeTex=" << activeTex << " tex2d=" << tex2d
+		          << " texRect=" << texRect << " rowLen=" << rowLen << "\n";
 		return false;
 	}
 	return true;
@@ -139,8 +143,8 @@ int main( int argc, char** argv ) {
 	FFMixed numParamsRes = plugMainFn( FF_GET_NUM_PARAMETERS, zero, nullptr );
 	const FFUInt32 numParams = numParamsRes.UIntValue;
 	std::cout << "Parameter count: " << numParams << "\n";
-	if( numParams != 12 ) {
-		std::cerr << "FAIL: Expected 12 parameters, got " << numParams << "\n";
+	if( numParams != 13 ) {
+		std::cerr << "FAIL: Expected 13 parameters, got " << numParams << "\n";
 		return 1;
 	}
 
@@ -194,7 +198,7 @@ int main( int argc, char** argv ) {
 		// Exercise parameters & render frames
 		for( int frame = 0; frame < 5; ++frame ) {
 			SetParameterStruct sp{};
-			sp.ParameterNumber       = 7; // Fit Mode
+			sp.ParameterNumber       = 8; // Fit Mode
 			sp.NewParameterValue.UIntValue = 0;
 			float fitVal = static_cast< float >( frame % 3 );
 			std::memcpy( &sp.NewParameterValue.UIntValue, &fitVal, sizeof( float ) );
