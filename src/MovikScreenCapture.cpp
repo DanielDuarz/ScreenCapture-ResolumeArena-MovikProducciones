@@ -124,7 +124,7 @@ GLuint compileShader( GLenum type, const char* source ) {
 static CFFGLPluginInfo PluginInfo(
 	PluginFactory< MovikScreenCapture >,
 	"MVSC",
-	"Movik Screen Capture",
+	"Movik Capture",
 	2,
 	1,
 	1,

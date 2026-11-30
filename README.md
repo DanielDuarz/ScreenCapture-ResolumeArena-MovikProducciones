@@ -40,7 +40,7 @@ Requiere Xcode Command Line Tools (`xcode-select --install`) y CMake (`brew inst
 ## Permiso obligatorio de macOS (solo la primera vez)
 
 macOS exige permiso explícito para que una app capture otras ventanas:
-1. Abre **Resolume Arena 7.16**, ve a **Sources** y arrastra **Movik Screen Capture** a un clip.
+1. Abre **Resolume Arena 7.16**, ve a **Sources** y arrastra **Movik Capture** a un clip.
 2. Dispara el clip o presiona **Refresh Sources**.
 3. Ve a **Ajustes del Sistema → Privacidad y seguridad → Grabación de pantalla y audio del sistema** y activa **Resolume Arena**.
 4. Reinicia Resolume Arena **una sola vez** para que macOS aplique el permiso.
