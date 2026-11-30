@@ -1,0 +1,8 @@
+build/
+cmake-build-*/
+.DS_Store
+*.xcworkspace
+*.xcodeproj/xcuserdata
+*.xcodeproj/project.xcworkspace
+dist/
+*.zip

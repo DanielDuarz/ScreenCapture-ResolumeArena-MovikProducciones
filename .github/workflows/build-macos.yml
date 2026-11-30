@@ -1,0 +1,78 @@
+name: Build macOS Universal FFGL Bundle
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Universal arm64 + x86_64)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="13.0"
+
+      - name: Build MovikScreenCapture.bundle and smoke test
+        run: cmake --build build --config Release --parallel
+
+      - name: Ad-hoc sign bundle
+        run: codesign --force --deep --sign - build/MovikScreenCapture.bundle
+
+      - name: Verify Universal binary architectures & exported FFGL symbols
+        run: |
+          BIN="build/MovikScreenCapture.bundle/Contents/MacOS/MovikScreenCapture"
+          echo "=== Architectures ==="
+          lipo -info "${BIN}"
+          lipo -info "${BIN}" | grep -q "arm64"
+          lipo -info "${BIN}" | grep -q "x86_64"
+          echo "=== Exported symbols (arm64) ==="
+          nm -arch arm64 -gU "${BIN}"
+          nm -arch arm64 -gU "${BIN}" | grep -q "_plugMain"
+          nm -arch arm64 -gU "${BIN}" | grep -q "_SetLogCallback"
+          echo "=== Exported symbols (x86_64) ==="
+          nm -arch x86_64 -gU "${BIN}"
+          nm -arch x86_64 -gU "${BIN}" | grep -q "_plugMain"
+          nm -arch x86_64 -gU "${BIN}" | grep -q "_SetLogCallback"
+          echo "=== Code signature verification ==="
+          codesign --verify --deep --strict --verbose=2 build/MovikScreenCapture.bundle
+
+      - name: Run native macOS FFGL + OpenGL 4.1 Core smoke test
+        run: |
+          ./build/movik_plugin_smoke_test build/MovikScreenCapture.bundle/Contents/MacOS/MovikScreenCapture
+
+      - name: Package MovikScreenCapture-macOS-Universal.zip
+        run: |
+          mkdir -p dist/MovikScreenCapture-macOS
+          cp -R build/MovikScreenCapture.bundle dist/MovikScreenCapture-macOS/
+          cp scripts/install_resolume.sh dist/MovikScreenCapture-macOS/
+          cp README.md dist/MovikScreenCapture-macOS/
+          chmod +x dist/MovikScreenCapture-macOS/install_resolume.sh
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent MovikScreenCapture-macOS MovikScreenCapture-macOS-Universal.zip
+
+      - name: Upload macOS Universal FFGL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MovikScreenCapture-macOS-Universal
+          path: dist/MovikScreenCapture-macOS-Universal.zip
+          retention-days: 90
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/MovikScreenCapture-macOS-Universal.zip

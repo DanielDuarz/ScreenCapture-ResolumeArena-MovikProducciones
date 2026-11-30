@@ -1,0 +1,871 @@
+#import "ScreenCaptureEngine.h"
+
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <os/lock.h>
+#import <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <mutex>
+#include <sstream>
+#include <unordered_set>
+
+namespace movik {
+
+struct ScreenCaptureEngine::Impl : public std::enable_shared_from_this< ScreenCaptureEngine::Impl > {
+	explicit Impl( LogCallback logCb ) : logger( std::move( logCb ) ) {
+		dispatch_queue_attr_t controlAttr = dispatch_queue_attr_make_with_qos_class(
+			DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0 );
+		controlQueue = dispatch_queue_create( "com.movik.screencapture.control", controlAttr );
+
+		dispatch_queue_attr_t frameAttr = dispatch_queue_attr_make_with_qos_class(
+			DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0 );
+		sampleQueue = dispatch_queue_create( "com.movik.screencapture.frames", frameAttr );
+	}
+
+	~Impl() {
+		os_unfair_lock_lock( &frameLock );
+		if( stagedBuffer != nullptr ) {
+			CVPixelBufferRelease( stagedBuffer );
+			stagedBuffer = nullptr;
+		}
+		os_unfair_lock_unlock( &frameLock );
+	}
+
+	void log( const std::string& msg ) {
+		if( logger ) {
+			logger( "[MovikScreenCapture] " + msg );
+		}
+	}
+
+	// Helpers executed ONLY on controlQueue
+	void startStreamLocked( const CaptureConfig& cfg, uint64_t generation );
+	void stopCurrentStreamOnControlQueue( void ( ^onStopped )( void ) );
+	SCStreamConfiguration* buildStreamConfig( double logicalW, double logicalH, double backingScale, const CaptureConfig& cfg ) const;
+	void scheduleDynamicResizeIfNeeded( double contentW, double contentH, double scaleFactor, uint64_t streamGen );
+
+	LogCallback logger;
+	dispatch_queue_t controlQueue = nullptr;
+	dispatch_queue_t sampleQueue  = nullptr;
+
+	// Lifetime & stream sequencing
+	std::atomic< bool > alive{ true };
+	std::atomic< bool > streamActive{ false };
+	std::atomic< bool > signalLost{ false };
+	std::atomic< bool > hasPermission{ true };
+	std::atomic< bool > promptedPermission{ false };
+	std::atomic< uint64_t > listRevision{ 0 };
+	std::atomic< uint64_t > activeGeneration{ 0 };
+
+	// Protected by stateMutex (metadata & source list)
+	mutable std::mutex stateMutex;
+	std::vector< SourceItem > windows;
+	std::vector< SourceItem > displays;
+	CaptureConfig currentConfig;
+
+	// Protected by frameLock (ultra-fast pointer swap for GPU IOSurface handoff)
+	os_unfair_lock frameLock      = OS_UNFAIR_LOCK_INIT;
+	CVPixelBufferRef stagedBuffer = nullptr;
+	uint32_t stagedWidth          = 0;
+	uint32_t stagedHeight         = 0;
+	uint64_t stagedSequence       = 0;
+
+	// Owned ONLY on controlQueue
+	SCStream* activeStream         = nil;
+	id activeDelegate              = nil;
+	CaptureConfig runningConfig;
+	double runningLogicalW         = 0.0;
+	double runningLogicalH         = 0.0;
+	double runningBackingScale     = 1.0;
+	bool hasRunningStream          = false;
+	std::chrono::steady_clock::time_point lastResizeUpdate{};
+};
+
+} // namespace movik
+
+// -----------------------------------------------------------------------------
+// Objective-C Delegate bridging ScreenCaptureKit callbacks to Impl
+// -----------------------------------------------------------------------------
+@interface MovikSCStreamDelegate : NSObject < SCStreamOutput, SCStreamDelegate >
+@property ( nonatomic, assign ) uint64_t streamGeneration;
+- ( instancetype )initWithImpl:( std::weak_ptr< movik::ScreenCaptureEngine::Impl > )impl
+                    generation:( uint64_t )generation;
+@end
+
+@implementation MovikSCStreamDelegate {
+	std::weak_ptr< movik::ScreenCaptureEngine::Impl > _weakImpl;
+}
+
+- ( instancetype )initWithImpl:( std::weak_ptr< movik::ScreenCaptureEngine::Impl > )impl
+                    generation:( uint64_t )generation {
+	self = [super init];
+	if( self ) {
+		_weakImpl         = std::move( impl );
+		_streamGeneration = generation;
+	}
+	return self;
+}
+
+- ( void )stream:( SCStream* )stream
+	didOutputSampleBuffer:( CMSampleBufferRef )sampleBuffer
+	               ofType:( SCStreamOutputType )type {
+	(void)stream;
+	if( type != SCStreamOutputTypeScreen || sampleBuffer == nullptr || !CMSampleBufferIsValid( sampleBuffer ) ) {
+		return;
+	}
+
+	auto impl = _weakImpl.lock();
+	if( !impl || !impl->alive.load( std::memory_order_relaxed ) ) {
+		return;
+	}
+	if( impl->activeGeneration.load( std::memory_order_relaxed ) != _streamGeneration ) {
+		return;
+	}
+
+	// Inspect frame attachments: only accept complete frames so idle/suspended packets never flash black.
+	CFArrayRef attachments = CMSampleBufferGetSampleBufferAttachmentsArray( sampleBuffer, false );
+	if( attachments == nullptr || CFArrayGetCount( attachments ) == 0 ) {
+		return;
+	}
+
+	CFDictionaryRef dict = static_cast< CFDictionaryRef >( CFArrayGetValueAtIndex( attachments, 0 ) );
+	if( dict == nullptr ) {
+		return;
+	}
+
+	CFTypeRef statusRef = CFDictionaryGetValue( dict, ( __bridge const void* )SCStreamFrameInfoStatus );
+	if( statusRef != nullptr ) {
+		NSInteger status = [( __bridge NSNumber* )statusRef integerValue];
+		if( status != SCFrameStatusComplete ) {
+			return;
+		}
+	}
+
+	CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer( sampleBuffer );
+	if( pixelBuffer == nullptr ) {
+		return;
+	}
+
+	IOSurfaceRef surface = CVPixelBufferGetIOSurface( pixelBuffer );
+	if( surface == nullptr ) {
+		return;
+	}
+
+	const uint32_t surfaceW = static_cast< uint32_t >( IOSurfaceGetWidth( surface ) );
+	const uint32_t surfaceH = static_cast< uint32_t >( IOSurfaceGetHeight( surface ) );
+	if( surfaceW == 0 || surfaceH == 0 ) {
+		return;
+	}
+
+	// Retain pixelBuffer to keep the IOSurface pinned in ScreenCaptureKit's buffer pool
+	// while the OpenGL thread binds it zero-copy. Release any previously unconsumed frame
+	// immediately so we hold at most 1 staged + 1 bound frame (well under queueDepth = 5).
+	CVPixelBufferRetain( pixelBuffer );
+
+	CVPixelBufferRef oldBuffer = nullptr;
+	os_unfair_lock_lock( &impl->frameLock );
+	oldBuffer            = impl->stagedBuffer;
+	impl->stagedBuffer   = pixelBuffer;
+	impl->stagedWidth    = surfaceW;
+	impl->stagedHeight   = surfaceH;
+	impl->stagedSequence += 1;
+	os_unfair_lock_unlock( &impl->frameLock );
+
+	if( oldBuffer != nullptr ) {
+		CVPixelBufferRelease( oldBuffer );
+	}
+
+	impl->streamActive.store( true, std::memory_order_relaxed );
+	impl->signalLost.store( false, std::memory_order_relaxed );
+
+	// Check whether a captured window was resized and smoothly adapt capture resolution.
+	CFDictionaryRef rectDict = static_cast< CFDictionaryRef >(
+		CFDictionaryGetValue( dict, ( __bridge const void* )SCStreamFrameInfoContentRect ) );
+	if( rectDict != nullptr ) {
+		CGRect contentRect = CGRectZero;
+		if( CGRectMakeWithDictionaryRepresentation( rectDict, &contentRect ) &&
+		    contentRect.size.width >= 32.0 && contentRect.size.height >= 32.0 ) {
+			double scaleFactor = 1.0;
+			CFTypeRef sfRef    = CFDictionaryGetValue( dict, ( __bridge const void* )SCStreamFrameInfoScaleFactor );
+			if( sfRef != nullptr ) {
+				scaleFactor = [( __bridge NSNumber* )sfRef doubleValue];
+				if( scaleFactor < 1.0 ) {
+					scaleFactor = 1.0;
+				}
+			}
+			impl->scheduleDynamicResizeIfNeeded(
+				contentRect.size.width, contentRect.size.height, scaleFactor, _streamGeneration );
+		}
+	}
+}
+
+- ( void )stream:( SCStream* )stream didStopWithError:( NSError* )error {
+	(void)stream;
+	auto impl = _weakImpl.lock();
+	if( !impl || !impl->alive.load( std::memory_order_relaxed ) ) {
+		return;
+	}
+
+	const uint64_t gen = _streamGeneration;
+	std::string errMsg = error ? std::string( [[error localizedDescription] UTF8String] ) : "stream stopped";
+
+	dispatch_async( impl->controlQueue, ^{
+		if( !impl->alive.load( std::memory_order_relaxed ) ) {
+			return;
+		}
+		if( impl->activeGeneration.load( std::memory_order_relaxed ) != gen ) {
+			return;
+		}
+		impl->activeStream     = nil;
+		impl->activeDelegate   = nil;
+		impl->hasRunningStream = false;
+		impl->streamActive.store( false, std::memory_order_relaxed );
+		impl->signalLost.store( true, std::memory_order_relaxed );
+		impl->log( "Capture stream stopped: " + errMsg );
+	} );
+}
+
+@end
+
+// -----------------------------------------------------------------------------
+// Helper functions
+// -----------------------------------------------------------------------------
+namespace movik {
+namespace {
+
+bool isIgnoredSystemBundle( NSString* bundleId ) {
+	if( bundleId == nil || bundleId.length == 0 ) {
+		return false;
+	}
+	static const std::unordered_set< std::string > kIgnored = {
+		"com.apple.dock",
+		"com.apple.controlcenter",
+		"com.apple.notificationcenterui",
+		"com.apple.WindowManager",
+		"com.apple.Spotlight",
+		"com.apple.wallpaper.agent",
+		"com.apple.loginwindow",
+		"com.apple.ScreenSaver.Engine",
+		"com.apple.systemuiserver",
+		"com.apple.AccessibilityVisualsAgent",
+		"com.apple.TextInputMenuAgent",
+		"com.apple.TextInputSwitcher",
+	};
+	return kIgnored.count( std::string( [bundleId UTF8String] ) ) > 0;
+}
+
+std::string truncateUtf8Safe( const std::string& input, size_t maxBytes ) {
+	if( input.size() <= maxBytes ) {
+		return input;
+	}
+	if( maxBytes <= 3 ) {
+		return input.substr( 0, maxBytes );
+	}
+	size_t cut = maxBytes - 3;
+	// Avoid splitting a multi-byte UTF-8 sequence.
+	while( cut > 0 && ( static_cast< unsigned char >( input[ cut ] ) & 0xC0 ) == 0x80 ) {
+		--cut;
+	}
+	return input.substr( 0, cut ) + "...";
+}
+
+std::string sanitizeSingleLine( const std::string& s ) {
+	std::string out;
+	out.reserve( s.size() );
+	bool lastSpace = false;
+	for( char c : s ) {
+		if( c == '\n' || c == '\r' || c == '\t' ) {
+			c = ' ';
+		}
+		if( c == ' ' ) {
+			if( !lastSpace && !out.empty() ) {
+				out.push_back( ' ' );
+			}
+			lastSpace = true;
+		} else {
+			out.push_back( c );
+			lastSpace = false;
+		}
+	}
+	while( !out.empty() && out.back() == ' ' ) {
+		out.pop_back();
+	}
+	return out;
+}
+
+double backingScaleForDisplay( CGDirectDisplayID displayId ) {
+	double scale          = 1.0;
+	CGDisplayModeRef mode = CGDisplayCopyDisplayMode( displayId );
+	if( mode != nullptr ) {
+		const size_t pixelW = CGDisplayModeGetPixelWidth( mode );
+		const size_t pointW = CGDisplayModeGetWidth( mode );
+		CGDisplayModeRelease( mode );
+		if( pointW > 0 && pixelW >= pointW ) {
+			scale = static_cast< double >( pixelW ) / static_cast< double >( pointW );
+		}
+	}
+	return ( scale >= 1.0 ) ? scale : 1.0;
+}
+
+double backingScaleForRect( CGRect rect ) {
+	CGDirectDisplayID displays[ 16 ];
+	uint32_t displayCount = 0;
+	if( CGGetDisplaysWithRect( rect, 16, displays, &displayCount ) == kCGErrorSuccess && displayCount > 0 ) {
+		return backingScaleForDisplay( displays[ 0 ] );
+	}
+	return backingScaleForDisplay( CGMainDisplayID() );
+}
+
+std::string friendlyDisplayName( CGDirectDisplayID displayId, size_t index ) {
+	if( CGDisplayIsBuiltin( displayId ) ) {
+		return "Built-in Retina Display";
+	}
+	if( CGDisplayIsMain( displayId ) ) {
+		return "Main External Display";
+	}
+	return "External Display " + std::to_string( index + 1 );
+}
+
+size_t clampEvenDim( double value, size_t minVal, size_t maxVal ) {
+	double clamped = std::max( static_cast< double >( minVal ), std::min( value, static_cast< double >( maxVal ) ) );
+	size_t iv      = static_cast< size_t >( std::llround( clamped ) );
+	iv             = ( iv / 2 ) * 2;
+	return std::max( minVal, iv );
+}
+
+} // namespace
+
+// -----------------------------------------------------------------------------
+// Impl methods (run on controlQueue)
+// -----------------------------------------------------------------------------
+SCStreamConfiguration* ScreenCaptureEngine::Impl::buildStreamConfig(
+	double logicalW, double logicalH, double backingScale, const CaptureConfig& cfg ) const {
+
+	SCStreamConfiguration* scConfig = [[SCStreamConfiguration alloc] init];
+	scConfig.pixelFormat            = kCVPixelFormatType_32BGRA;
+	scConfig.colorSpaceName         = kCGColorSpaceSRGB;
+	scConfig.showsCursor            = cfg.showCursor ? YES : NO;
+	scConfig.capturesAudio          = NO;
+	scConfig.queueDepth             = 5;
+	scConfig.scalesToFit            = YES;
+
+	const int fps                = std::max( 15, std::min( cfg.targetFps, 120 ) );
+	scConfig.minimumFrameInterval = CMTimeMake( 1, fps );
+
+	if( @available( macOS 14.0, * ) ) {
+		scConfig.ignoreShadowsSingleWindow = YES;
+	}
+
+	double targetW = std::max( 64.0, logicalW );
+	double targetH = std::max( 64.0, logicalH );
+
+	switch( cfg.resolutionMode ) {
+	case ResolutionMode::Retina2x: {
+		const double s = std::max( 1.0, std::min( backingScale, 2.0 ) );
+		targetW *= s;
+		targetH *= s;
+		// Cap to 4K max dimension to protect VRAM on ultra-wide 6K displays
+		const double maxDim = 3840.0;
+		if( targetW > maxDim || targetH > maxDim ) {
+			const double ratio = std::min( maxDim / targetW, maxDim / targetH );
+			targetW *= ratio;
+			targetH *= ratio;
+		}
+		break;
+	}
+	case ResolutionMode::Cap1080p: {
+		if( targetW > 1920.0 || targetH > 1080.0 ) {
+			const double ratio = std::min( 1920.0 / targetW, 1080.0 / targetH );
+			targetW *= ratio;
+			targetH *= ratio;
+		}
+		break;
+	}
+	case ResolutionMode::Native1x:
+	default: {
+		const double maxDim = 3840.0;
+		if( targetW > maxDim || targetH > maxDim ) {
+			const double ratio = std::min( maxDim / targetW, maxDim / targetH );
+			targetW *= ratio;
+			targetH *= ratio;
+		}
+		break;
+	}
+	}
+
+	scConfig.width  = clampEvenDim( targetW, 64, 4096 );
+	scConfig.height = clampEvenDim( targetH, 64, 4096 );
+	return scConfig;
+}
+
+void ScreenCaptureEngine::Impl::stopCurrentStreamOnControlQueue( void ( ^onStopped )( void ) ) {
+	SCStream* streamToStop = activeStream;
+	activeStream           = nil;
+	activeDelegate         = nil;
+	hasRunningStream       = false;
+	streamActive.store( false, std::memory_order_relaxed );
+
+	if( streamToStop == nil ) {
+		if( onStopped ) {
+			onStopped();
+		}
+		return;
+	}
+
+	dispatch_queue_t q = controlQueue;
+	[streamToStop stopCaptureWithCompletionHandler:^( NSError* _Nullable error ) {
+		(void)error;
+		if( onStopped ) {
+			dispatch_async( q, onStopped );
+		}
+	}];
+}
+
+void ScreenCaptureEngine::Impl::startStreamLocked( const CaptureConfig& cfg, uint64_t generation ) {
+	if( !alive.load( std::memory_order_relaxed ) ) {
+		return;
+	}
+	if( activeGeneration.load( std::memory_order_relaxed ) != generation ) {
+		return;
+	}
+
+	if( cfg.sourceId == 0 ) {
+		stopCurrentStreamOnControlQueue( nil );
+		signalLost.store( false, std::memory_order_relaxed );
+		return;
+	}
+
+	// Fast path: same source is already streaming — update configuration live without restarting!
+	if( hasRunningStream && activeStream != nil &&
+	    runningConfig.mode == cfg.mode &&
+	    runningConfig.sourceId == cfg.sourceId ) {
+		if( runningConfig.showCursor == cfg.showCursor &&
+		    runningConfig.targetFps == cfg.targetFps &&
+		    runningConfig.resolutionMode == cfg.resolutionMode ) {
+			return;
+		}
+		SCStreamConfiguration* updated = buildStreamConfig( runningLogicalW, runningLogicalH, runningBackingScale, cfg );
+		runningConfig                  = cfg;
+		[activeStream updateConfiguration:updated
+		                completionHandler:^( NSError* _Nullable err ) {
+			                if( err != nil ) {
+				                // Non-fatal; keep running
+			                }
+		                }];
+		return;
+	}
+
+	// Otherwise stop previous stream and start a fresh one for the new source.
+	std::weak_ptr< Impl > weakSelf = shared_from_this();
+	stopCurrentStreamOnControlQueue( ^{
+		auto self = weakSelf.lock();
+		if( !self || !self->alive.load( std::memory_order_relaxed ) ) {
+			return;
+		}
+		if( self->activeGeneration.load( std::memory_order_relaxed ) != generation ) {
+			return;
+		}
+
+		[SCShareableContent
+			getShareableContentExcludingDesktopWindows:YES
+			                       onScreenWindowsOnly:NO
+			                         completionHandler:^( SCShareableContent* _Nullable content, NSError* _Nullable error ) {
+				                         dispatch_async( self->controlQueue, ^{
+					                         if( !self->alive.load( std::memory_order_relaxed ) ||
+					                             self->activeGeneration.load( std::memory_order_relaxed ) != generation ) {
+						                         return;
+					                         }
+					                         if( error != nil || content == nil ) {
+						                         self->hasPermission.store( CGPreflightScreenCaptureAccess(), std::memory_order_relaxed );
+						                         self->signalLost.store( true, std::memory_order_relaxed );
+						                         if( error != nil ) {
+							                         self->log( std::string( "SCShareableContent error: " ) +
+							                                    [[error localizedDescription] UTF8String] );
+						                         }
+						                         return;
+					                         }
+
+					                         self->hasPermission.store( true, std::memory_order_relaxed );
+
+					                         SCContentFilter* filter = nil;
+					                         double logicalW         = 1920.0;
+					                         double logicalH         = 1080.0;
+					                         double backingScale     = 1.0;
+
+					                         if( cfg.mode == CaptureMode::Window ) {
+						                         SCWindow* foundWindow = nil;
+						                         for( SCWindow* w in content.windows ) {
+							                         if( static_cast< uint64_t >( w.windowID ) == cfg.sourceId ) {
+								                         foundWindow = w;
+								                         break;
+							                         }
+						                         }
+						                         if( foundWindow == nil ) {
+							                         self->signalLost.store( true, std::memory_order_relaxed );
+							                         self->log( "Selected window is no longer available." );
+							                         return;
+						                         }
+						                         filter       = [[SCContentFilter alloc] initWithDesktopIndependentWindow:foundWindow];
+						                         logicalW     = foundWindow.frame.size.width;
+						                         logicalH     = foundWindow.frame.size.height;
+						                         backingScale = backingScaleForRect( foundWindow.frame );
+					                         } else {
+						                         SCDisplay* foundDisplay = nil;
+						                         for( SCDisplay* d in content.displays ) {
+							                         if( static_cast< uint64_t >( d.displayID ) == cfg.sourceId ) {
+								                         foundDisplay = d;
+								                         break;
+							                         }
+						                         }
+						                         if( foundDisplay == nil ) {
+							                         self->signalLost.store( true, std::memory_order_relaxed );
+							                         self->log( "Selected display is no longer available." );
+							                         return;
+						                         }
+						                         filter       = [[SCContentFilter alloc] initWithDisplay:foundDisplay excludingWindows:@[]];
+						                         logicalW     = static_cast< double >( foundDisplay.width );
+						                         logicalH     = static_cast< double >( foundDisplay.height );
+						                         backingScale = backingScaleForDisplay( foundDisplay.displayID );
+					                         }
+
+					                         SCStreamConfiguration* scConfig = self->buildStreamConfig(
+						                         logicalW, logicalH, backingScale, cfg );
+
+					                         MovikSCStreamDelegate* delegate = [[MovikSCStreamDelegate alloc]
+						                         initWithImpl:weakSelf
+						                           generation:generation];
+
+					                         SCStream* stream = [[SCStream alloc] initWithFilter:filter
+					                                                               configuration:scConfig
+					                                                                    delegate:delegate];
+					                         if( stream == nil ) {
+						                         self->signalLost.store( true, std::memory_order_relaxed );
+						                         self->log( "Failed to create SCStream." );
+						                         return;
+					                         }
+
+					                         NSError* addErr = nil;
+					                         BOOL added      = [stream addStreamOutput:delegate
+					                                                              type:SCStreamOutputTypeScreen
+					                                                sampleHandlerQueue:self->sampleQueue
+					                                                             error:&addErr];
+					                         if( !added ) {
+						                         self->signalLost.store( true, std::memory_order_relaxed );
+						                         self->log( std::string( "addStreamOutput failed: " ) +
+						                                    ( addErr ? [[addErr localizedDescription] UTF8String] : "unknown" ) );
+						                         return;
+					                         }
+
+					                         self->activeStream        = stream;
+					                         self->activeDelegate      = delegate;
+					                         self->runningConfig       = cfg;
+					                         self->runningLogicalW     = logicalW;
+					                         self->runningLogicalH     = logicalH;
+					                         self->runningBackingScale = backingScale;
+					                         self->hasRunningStream    = true;
+					                         self->lastResizeUpdate    = std::chrono::steady_clock::now();
+
+					                         [stream startCaptureWithCompletionHandler:^( NSError* _Nullable startErr ) {
+						                         dispatch_async( self->controlQueue, ^{
+							                         if( !self->alive.load( std::memory_order_relaxed ) ||
+							                             self->activeGeneration.load( std::memory_order_relaxed ) != generation ) {
+								                         [stream stopCaptureWithCompletionHandler:nil];
+								                         return;
+							                         }
+							                         if( startErr != nil ) {
+								                         self->activeStream     = nil;
+								                         self->activeDelegate   = nil;
+								                         self->hasRunningStream = false;
+								                         self->streamActive.store( false, std::memory_order_relaxed );
+								                         self->signalLost.store( true, std::memory_order_relaxed );
+								                         self->log( std::string( "startCapture failed: " ) +
+								                                    [[startErr localizedDescription] UTF8String] );
+							                         } else {
+								                         self->streamActive.store( true, std::memory_order_relaxed );
+								                         self->signalLost.store( false, std::memory_order_relaxed );
+							                         }
+						                         } );
+					                         }];
+				                         } );
+			                         }];
+	} );
+}
+
+void ScreenCaptureEngine::Impl::scheduleDynamicResizeIfNeeded(
+	double contentW, double contentH, double scaleFactor, uint64_t streamGen ) {
+	std::weak_ptr< Impl > weakSelf = shared_from_this();
+	dispatch_async( controlQueue, ^{
+		auto self = weakSelf.lock();
+		if( !self || !self->alive.load( std::memory_order_relaxed ) ) {
+			return;
+		}
+		if( !self->hasRunningStream || self->activeStream == nil ||
+		    self->activeGeneration.load( std::memory_order_relaxed ) != streamGen ||
+		    self->runningConfig.mode != CaptureMode::Window ) {
+			return;
+		}
+
+		const auto now = std::chrono::steady_clock::now();
+		if( std::chrono::duration_cast< std::chrono::milliseconds >( now - self->lastResizeUpdate ).count() < 150 ) {
+			return;
+		}
+
+		// contentRect is in logical points in ScreenCaptureKit; check if window dimensions changed meaningfully.
+		if( std::abs( contentW - self->runningLogicalW ) >= 4.0 ||
+		    std::abs( contentH - self->runningLogicalH ) >= 4.0 ) {
+			self->runningLogicalW     = contentW;
+			self->runningLogicalH     = contentH;
+			self->runningBackingScale = std::max( 1.0, scaleFactor );
+			self->lastResizeUpdate    = now;
+
+			SCStreamConfiguration* updated = self->buildStreamConfig(
+				self->runningLogicalW, self->runningLogicalH, self->runningBackingScale, self->runningConfig );
+			[self->activeStream updateConfiguration:updated completionHandler:nil];
+		}
+	} );
+}
+
+// -----------------------------------------------------------------------------
+// Public ScreenCaptureEngine API
+// -----------------------------------------------------------------------------
+ScreenCaptureEngine::ScreenCaptureEngine( LogCallback logger )
+	: impl_( std::make_shared< Impl >( std::move( logger ) ) ) {}
+
+ScreenCaptureEngine::~ScreenCaptureEngine() {
+	if( !impl_ ) {
+		return;
+	}
+	impl_->alive.store( false, std::memory_order_release );
+	impl_->activeGeneration.fetch_add( 1, std::memory_order_acq_rel );
+
+	// Schedule non-blocking stream shutdown on controlQueue; Impl stays alive until
+	// the block completes because the block retains `implCopy`.
+	auto implCopy = impl_;
+	dispatch_async( implCopy->controlQueue, ^{
+		implCopy->stopCurrentStreamOnControlQueue( nil );
+	} );
+}
+
+void ScreenCaptureEngine::refreshSourcesAsync( bool promptPermissionIfNeeded ) {
+	if( !impl_ || !impl_->alive.load( std::memory_order_relaxed ) ) {
+		return;
+	}
+
+	const bool preflight = CGPreflightScreenCaptureAccess();
+	if( !preflight ) {
+		impl_->hasPermission.store( false, std::memory_order_relaxed );
+		if( promptPermissionIfNeeded && !impl_->promptedPermission.exchange( true ) ) {
+			// Register Resolume Arena in macOS Screen Recording permissions list once.
+			CGRequestScreenCaptureAccess();
+		}
+		// Still bump revision so UI can display the permission hint cleanly.
+		impl_->listRevision.fetch_add( 1, std::memory_order_acq_rel );
+		return;
+	}
+
+	impl_->hasPermission.store( true, std::memory_order_relaxed );
+	std::weak_ptr< Impl > weakImpl = impl_;
+	const pid_t selfPid            = getpid();
+
+	[SCShareableContent
+		getShareableContentExcludingDesktopWindows:YES
+		                       onScreenWindowsOnly:NO
+		                         completionHandler:^( SCShareableContent* _Nullable content, NSError* _Nullable error ) {
+			                         auto impl = weakImpl.lock();
+			                         if( !impl || !impl->alive.load( std::memory_order_relaxed ) ) {
+				                         return;
+			                         }
+
+			                         if( error != nil || content == nil ) {
+				                         impl->hasPermission.store( CGPreflightScreenCaptureAccess(), std::memory_order_relaxed );
+				                         impl->listRevision.fetch_add( 1, std::memory_order_acq_rel );
+				                         return;
+			                         }
+
+			                         std::vector< SourceItem > newWindows;
+			                         newWindows.reserve( content.windows.count );
+
+			                         for( SCWindow* w in content.windows ) {
+				                         if( w.windowLayer != 0 ) {
+					                         continue;
+				                         }
+				                         if( w.frame.size.width < 64.0 || w.frame.size.height < 64.0 ) {
+					                         continue;
+				                         }
+				                         SCRunningApplication* app = w.owningApplication;
+				                         if( app == nil ) {
+					                         continue;
+				                         }
+				                         if( app.processID == selfPid ) {
+					                         // Skip Resolume Arena's own windows to prevent accidental feedback loops.
+					                         continue;
+				                         }
+				                         if( isIgnoredSystemBundle( app.bundleIdentifier ) ) {
+					                         continue;
+				                         }
+
+				                         std::string appName = app.applicationName
+				                                                   ? sanitizeSingleLine( [app.applicationName UTF8String] )
+				                                                   : "App";
+				                         std::string title   = w.title
+				                                                   ? sanitizeSingleLine( [w.title UTF8String] )
+				                                                   : "";
+
+				                         if( title.empty() && !w.isOnScreen ) {
+					                         // Skip invisible/background helper windows without titles.
+					                         continue;
+				                         }
+
+				                         const int iw = static_cast< int >( std::llround( w.frame.size.width ) );
+				                         const int ih = static_cast< int >( std::llround( w.frame.size.height ) );
+
+				                         std::string baseLabel = title.empty()
+				                                                     ? appName
+				                                                     : ( appName + " - " + title );
+				                         baseLabel = truncateUtf8Safe( baseLabel, 56 );
+				                         baseLabel += " (" + std::to_string( iw ) + "x" + std::to_string( ih ) + ")";
+
+				                         SourceItem item;
+				                         item.id         = static_cast< uint64_t >( w.windowID );
+				                         item.label      = std::move( baseLabel );
+				                         item.width      = iw;
+				                         item.height     = ih;
+				                         item.isOnScreen = ( w.isOnScreen == YES );
+				                         newWindows.push_back( std::move( item ) );
+			                         }
+
+			                         // Sort on-screen windows first, then alphabetically by label for fast live lookup.
+			                         std::stable_sort( newWindows.begin(), newWindows.end(),
+			                                           []( const SourceItem& a, const SourceItem& b ) {
+				                                           if( a.isOnScreen != b.isOnScreen ) {
+					                                           return a.isOnScreen > b.isOnScreen;
+				                                           }
+				                                           return a.label < b.label;
+			                                           } );
+
+			                         std::vector< SourceItem > newDisplays;
+			                         newDisplays.reserve( content.displays.count );
+			                         size_t dispIdx = 0;
+			                         for( SCDisplay* d in content.displays ) {
+				                         SourceItem item;
+				                         item.id     = static_cast< uint64_t >( d.displayID );
+				                         item.width  = static_cast< int >( d.width );
+				                         item.height = static_cast< int >( d.height );
+				                         item.label  = friendlyDisplayName( d.displayID, dispIdx ) +
+				                                      " (" + std::to_string( item.width ) + "x" + std::to_string( item.height ) + ")";
+				                         item.isOnScreen = true;
+				                         newDisplays.push_back( std::move( item ) );
+				                         ++dispIdx;
+			                         }
+
+			                         {
+				                         std::lock_guard< std::mutex > lk( impl->stateMutex );
+				                         impl->windows  = std::move( newWindows );
+				                         impl->displays = std::move( newDisplays );
+			                         }
+			                         impl->hasPermission.store( true, std::memory_order_relaxed );
+			                         impl->listRevision.fetch_add( 1, std::memory_order_acq_rel );
+		                         }];
+}
+
+void ScreenCaptureEngine::startOrUpdateCapture( const CaptureConfig& config ) {
+	if( !impl_ || !impl_->alive.load( std::memory_order_relaxed ) ) {
+		return;
+	}
+
+	{
+		std::lock_guard< std::mutex > lk( impl_->stateMutex );
+		impl_->currentConfig = config;
+	}
+
+	// Only bump generation if source changed or stopping; keep same generation for in-place updates
+	// unless stream isn't running yet.
+	std::weak_ptr< Impl > weakImpl = impl_;
+	dispatch_async( impl_->controlQueue, ^{
+		auto impl = weakImpl.lock();
+		if( !impl || !impl->alive.load( std::memory_order_relaxed ) ) {
+			return;
+		}
+		const bool sameRunningSource = impl->hasRunningStream && impl->activeStream != nil &&
+		                               impl->runningConfig.mode == config.mode &&
+		                               impl->runningConfig.sourceId == config.sourceId &&
+		                               config.sourceId != 0;
+		const uint64_t gen = sameRunningSource
+		                         ? impl->activeGeneration.load( std::memory_order_relaxed )
+		                         : impl->activeGeneration.fetch_add( 1, std::memory_order_acq_rel ) + 1;
+		impl->startStreamLocked( config, gen );
+	} );
+}
+
+void ScreenCaptureEngine::stopCapture() {
+	if( !impl_ ) {
+		return;
+	}
+	impl_->activeGeneration.fetch_add( 1, std::memory_order_acq_rel );
+	std::weak_ptr< Impl > weakImpl = impl_;
+	dispatch_async( impl_->controlQueue, ^{
+		auto impl = weakImpl.lock();
+		if( !impl ) {
+			return;
+		}
+		impl->stopCurrentStreamOnControlQueue( nil );
+	} );
+}
+
+bool ScreenCaptureEngine::acquireLatestFrame( uint64_t lastSequence, CapturedFrame& outFrame ) {
+	if( !impl_ ) {
+		return false;
+	}
+	os_unfair_lock_lock( &impl_->frameLock );
+	if( impl_->stagedBuffer == nullptr || impl_->stagedSequence == lastSequence ) {
+		os_unfair_lock_unlock( &impl_->frameLock );
+		return false;
+	}
+
+	// Transfer ownership of stagedBuffer directly to caller (zero extra retain/release).
+	outFrame.pixelBuffer = impl_->stagedBuffer;
+	outFrame.width       = impl_->stagedWidth;
+	outFrame.height      = impl_->stagedHeight;
+	outFrame.sequence    = impl_->stagedSequence;
+	impl_->stagedBuffer  = nullptr;
+	os_unfair_lock_unlock( &impl_->frameLock );
+	return true;
+}
+
+EngineSnapshot ScreenCaptureEngine::getSnapshot() const {
+	EngineSnapshot snap;
+	if( !impl_ ) {
+		return snap;
+	}
+	snap.hasPermission = impl_->hasPermission.load( std::memory_order_relaxed );
+	snap.streamActive  = impl_->streamActive.load( std::memory_order_relaxed );
+	snap.signalLost    = impl_->signalLost.load( std::memory_order_relaxed );
+	snap.listRevision  = impl_->listRevision.load( std::memory_order_acquire );
+	{
+		std::lock_guard< std::mutex > lk( impl_->stateMutex );
+		snap.windows  = impl_->windows;
+		snap.displays = impl_->displays;
+	}
+	return snap;
+}
+
+uint64_t ScreenCaptureEngine::getListRevision() const {
+	return impl_ ? impl_->listRevision.load( std::memory_order_acquire ) : 0;
+}
+
+bool ScreenCaptureEngine::isStreamActive() const {
+	return impl_ ? impl_->streamActive.load( std::memory_order_relaxed ) : false;
+}
+
+bool ScreenCaptureEngine::isSignalLost() const {
+	return impl_ ? impl_->signalLost.load( std::memory_order_relaxed ) : false;
+}
+
+} // namespace movik
